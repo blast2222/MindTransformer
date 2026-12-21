@@ -215,6 +215,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=str, default='config.yaml', help='Path to configuration file')
     parser.add_argument('--layer', type=int, default=-1, help='Specify a single layer to extract (0-indexed). Default is -1 to extract all layers.')
+    parser.add_argument('--positions_only', action='store_true',
+                        help='forward をせず、単語ごとのトークン位置 (*_word_positions.gz) だけを書き出す。'
+                             'モデル本体は読み込まない (tokenizer だけ使う)。activation は書かない。')
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -301,16 +304,18 @@ def main():
             token = config['auth'].get('huggingface_token')
             if token == "<INSERT_YOUR_HUGGINGFACE_TOKEN_HERE>":
                 token = None
-            model = AutoModelForCausalLM.from_pretrained(model_name, token=token, **from_pretrained_kwargs)
+            if not args.positions_only:
+                model = AutoModelForCausalLM.from_pretrained(model_name, token=token, **from_pretrained_kwargs)
             tokenizer = AutoTokenizer.from_pretrained(model_name, token=token)
             if tokenizer.pad_token is None: tokenizer.pad_token = tokenizer.eos_token
 
-            temp_extractor = ActivationExtractor(model, model_type, [], -1)
-            n_layers = temp_extractor.get_num_layers()
-            del temp_extractor
-            clear_cuda_cache()
+            if not args.positions_only:
+                temp_extractor = ActivationExtractor(model, model_type, [], -1)
+                n_layers = temp_extractor.get_num_layers()
+                del temp_extractor
+                clear_cuda_cache()
 
-            extractor = ActivationExtractor(model, model_type, activation_keys, args.layer)
+                extractor = ActivationExtractor(model, model_type, activation_keys, args.layer)
 
             for run in tqdm(range(n_runs), desc=f"Processing runs for {model_name}", leave=False):
                 run_label = run_labels[run]
@@ -454,6 +459,36 @@ def main():
                         words_in_batch[b_start].append((idx_word, c1))
                         words_in_batch[b_end_tok].append((idx_word, c2))
                     word_end_batch[idx_word] = b_end_tok
+
+                # --- 単語ごとのトークン位置を書き出す (activation には影響しない) ---
+                # 下の推論ループと同じ規則で position_ids を作り、各単語が平均に使うトークンの
+                # (区切り番号, トークン番号, position_id) を保存する。窓平均側で RoPE の位置を
+                # 振り直す (window_avg_pool_activations.py --rope_position_mode window) のに使う。
+                all_position_ids = inputs['attention_mask'].long().cumsum(-1) - 1
+                all_position_ids.masked_fill_(inputs['attention_mask'] == 0, 1)
+                word_token_coords = [[] for _ in range(len(word_list))]
+                for b_idx in sorted(words_in_batch):
+                    for idx_word, coords in words_in_batch[b_idx]:
+                        word_token_coords[idx_word].extend(coords)
+                word_tokens = []
+                for coords in word_token_coords:
+                    arr = np.array([(b, t, int(all_position_ids[b, t])) for (b, t) in coords], dtype=np.int64).reshape(-1, 3)
+                    word_tokens.append(arr)
+                positions_data = {
+                    'word_tokens': word_tokens,  # 単語ごとに (n_tokens, 3) = (区切り番号, トークン番号, position_id)
+                    'input_ids': inputs['input_ids'].numpy(),
+                    'attention_mask': inputs['attention_mask'].numpy(),
+                    'position_ids': all_position_ids.numpy(),
+                    'max_tokens': max_tokens,
+                    'overflow_stride': 64,
+                    'n_words': len(word_list),
+                }
+                sanitized_model_name = model_name.replace("/", "_")
+                positions_filename = os.path.join(output_folder, f'{sanitized_model_name}_{dataset_name}_{lang}_run-{run_label}_word_positions.gz')
+                with open(positions_filename, 'wb') as f: joblib.dump(positions_data, f, compress=4)
+                print(f"  Saved word positions: {positions_filename}")
+                if args.positions_only:
+                    continue
 
                 # --- Streaming Loop ---
                 num_layers_to_process = n_layers if args.layer == -1 else 1
