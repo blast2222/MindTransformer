@@ -11,6 +11,9 @@ extract_llm_activations.py は run の全文を 2048 トークンずつ forward 
   「窓の先頭トークンからの位置」で float64 で回してから平均する (window_avg_pool_activations.py の
   --rope_position_mode window と同じ規則で、時計を含まない)。RoPE は linear の後に掛かるので、
   他の state は位置の起点によらない。
+- --rope_position_mode sequence では、q/k-with-rope を forward のときの位置 (系列の先頭 = 0 から連続した番号、
+  つまり文脈の先頭からの位置) のまま回す (西本先生のスライディング窓と同じ与え方)。他の state は window と
+  同じなので出力せず、--link_base_model_key の同じ k のディレクトリの npz への相対 symlink で埋める。
 
 単語とトークンの対応: extract_llm_activations.py --positions_only が書いた *_word_positions.gz の単語ごとのトークンと、
 run 全文を同じ設定でトークン化し直した offset から、各単語の文字の範囲を作る (input_ids の一致を確かめる)。
@@ -34,6 +37,7 @@ BOS を付けないモデル (Qwen3) では系列の先頭トークンが attent
 
 出力: <out_root>/<model_key>-ctx<k>s/lpp_en-emb-window10s-stride2s-<model_key>-ctx<k>s-avg-<series>.npz
 (k = -1 は -ctxfull)。keys / vecs は window_avg_pool_activations.py の出力と同じ形。
+--rope_position_mode sequence のモデルキーは <model_key>-ctx<k>s-seqpos。
 """
 import argparse
 import bisect
@@ -48,7 +52,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from config_utils import load_config
 from extract_llm_activations import ActivationExtractor, clear_cuda_cache
 from window_avg_pool_activations import (
-    ACT_DIR, STATE_RENAME, load_rope_geometry, make_windows, rotate_heads, sanitize_model,
+    ACT_DIR, STATE_RENAME, link_unchanged_series, load_rope_geometry, make_windows, rotate_heads, sanitize_model,
 )
 
 # 窓平均に出す state (q/k-with-rope は回転前の q / k から自前で回す)
@@ -144,8 +148,19 @@ def main():
                              "系列の先頭トークンが attention sink になり極端な値を持つので、それが窓の単語にならないよう"
                              "Llama の BOS と同じ役のトークンを置く。単語には割り当てない。Qwen3 の <|endoftext|> は"
                              "直後のトークンも sink にするので使わない")
+    parser.add_argument("--rope_position_mode", choices=("window", "sequence"), default="window",
+                        help="q/k-with-rope の回転位置。window = 窓の先頭トークンからの位置 (既定、従来と同一)、"
+                             "sequence = forward した系列の先頭 (文脈の先頭) から連続した位置のまま。"
+                             "sequence では q/k-with-rope だけを書き、他の state は --link_base_model_key の npz に link する")
+    parser.add_argument("--link_base_model_key", default=None,
+                        help="sequence で他の state の npz を借りる元のモデルキー (例 llama-3.2-1b。"
+                             "k ごとに <これ>-ctx<k>s を見る)")
     parser.add_argument("--out_root", required=True)
     args = parser.parse_args()
+    sequence_mode = args.rope_position_mode == "sequence"
+    if sequence_mode and args.link_base_model_key is None:
+        raise SystemExit("--rope_position_mode sequence には --link_base_model_key が要る")
+    out_states = list(ROPE_FROM) if sequence_mode else list(PLAIN_STATES) + list(ROPE_FROM)
 
     config = load_config(args.config)
     max_tokens = config["text_processing"]["processing"]["max_tokens"]
@@ -175,7 +190,7 @@ def main():
     win_label = f"window{fmt(args.window_s)}s-stride{fmt(args.stride_s)}s"
 
     for seconds in args.context_seconds:
-        key = f"{args.model_key}-{context_label(seconds)}"
+        key = f"{args.model_key}-{context_label(seconds)}" + ("-seqpos" if sequence_mode else "")
         out_dir = os.path.join(args.out_root, key)
         os.makedirs(out_dir, exist_ok=True)
         accum = {}  # (series state, layer) -> list of vectors (窓順)
@@ -233,9 +248,10 @@ def main():
                     positions = pos[b].numpy()[needed]
                     # 窓の先頭トークン s = 元になる単語の先頭トークンの位置の最小値
                     # (window_avg_pool_activations.py の --rope_position_mode window と同じ定義)
-                    ws_pos = min(int(pos[b, assignment[w][0]]) for w in sources)
+                    # sequence では起点を引かず、forward のときの位置のまま回す
+                    ws_pos = 0 if sequence_mode else min(int(pos[b, assignment[w][0]]) for w in sources)
                     out = {}
-                    for state in list(PLAIN_STATES) + list(ROPE_FROM):
+                    for state in out_states:
                         source = ROPE_FROM.get(state, state)
                         for layer in range(n_layers):
                             tokens = acts[source][layer][b].numpy()[needed]  # (needed tokens, dim)
@@ -271,6 +287,9 @@ def main():
             np.savez(os.path.join(out_dir, f"lpp_en-emb-{win_label}-{key}-avg-{series}.npz"),
                      keys=np.array(win_keys, dtype=object), vecs=np.stack(vecs, axis=0))
         print(f"saved {len(accum)} npz to {out_dir} (windows={len(win_keys)}, tokens={n_tokens_total})", flush=True)
+        if sequence_mode:
+            link_unchanged_series(f"{args.link_base_model_key}-{context_label(seconds)}", key, win_label,
+                                  args.out_root, [STATE_RENAME[s] for s in ROPE_FROM])
 
 
 if __name__ == "__main__":
