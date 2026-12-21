@@ -138,6 +138,22 @@ class ActivationExtractor:
             self.hooks.append(self._get_module(layer, arch_map['k_proj']).register_forward_hook(create_qkv_hook('k')))
             self.hooks.append(self._get_module(layer, arch_map['v_proj']).register_forward_hook(create_qkv_hook('v')))
 
+            # Qwen3 などは q_proj / k_proj の後に head ごとの RMSNorm (q_norm / k_norm) を掛けてから RoPE を回す。
+            # RoPE が掛かるのは norm の後なので、per_head_q / per_head_k を norm の出力で上書きする
+            # (forward hook は実行順に発火するので、q_proj の hook が先に書いた値を後から置き換える)。
+            # q_norm を持たない Llama ではこの hook は登録されず、出力は変わらない。
+            def create_qk_norm_hook(key_char):
+                def hook(module, module_input, module_output):
+                    B, S, H, head_dim = module_output.shape
+                    self._save_activation(f'per_head_{key_char}', layer_idx, module_output.reshape(B, S, H * head_dim))
+                    self._save_activation(f'head_averaged_{key_char}', layer_idx, module_output.mean(dim=2))
+                return hook
+            attn_module = self._get_module(layer, 'self_attn')
+            for key_char in ('q', 'k'):
+                norm_module = getattr(attn_module, f'{key_char}_norm', None)
+                if isinstance(norm_module, torch.nn.Module):
+                    self.hooks.append(norm_module.register_forward_hook(create_qk_norm_hook(key_char)))
+
         if 'o_proj' in arch_map:
             def hook_o_proj(module, module_input, module_output):
                 self._save_activation('per_head_context_vector', layer_idx, module_input[0])

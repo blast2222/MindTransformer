@@ -80,22 +80,22 @@ custom_models:
 # Models to run
 models:
   - name: "Qwen/Qwen3-32B"
-    enabled: true
+    enabled: false
     type: "qwen"
   - name: "Qwen/Qwen3-0.6B"
-    enabled: true
+    enabled: false
     type: "qwen"
   - name: "Qwen/Qwen3-1.7B"
     enabled: true
     type: "qwen"
   - name: "Qwen/Qwen3-4B"
-    enabled: true
+    enabled: false
     type: "qwen"
   - name: "Qwen/Qwen3-8B"
-    enabled: true
+    enabled: false
     type: "qwen"
   - name: "Qwen/Qwen3-14B"
-    enabled: true
+    enabled: false
     type: "qwen"
 
 # Baseline models configuration
