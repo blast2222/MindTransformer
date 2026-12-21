@@ -18,6 +18,10 @@ run 全文を同じ設定でトークン化し直した offset から、各単�
 「次の単語の先頭トークンまで」を前の単語に含めるのと同じ)。トークンを持たない単語は、元の抽出器と同じく
 直前の単語のベクトルで埋める。
 
+BOS を付けないモデル (Qwen3) では系列の先頭トークンが attention sink になり、中間層の残差の流れに極端な値を持つ。
+文脈 0 s ではそれが窓の単語になって窓平均を壊すので、--prefix_token で Llama の BOS と同じ役の特殊トークンを先頭に置く
+(Qwen3 は <|im_start|>。<|endoftext|> は文書の区切りとして直後のトークンも sink にするので使わない)。
+
 --context_seconds -1 は「run の先頭から窓の終わりまで」で、因果的な attention なので元の run 全体の forward と
 同じ値になる (2048 トークンの区切りが無い run なら)。実装の確認用。
 
@@ -25,6 +29,8 @@ run 全文を同じ設定でトークン化し直した offset から、各単�
   python extract_llm_context_window_activations.py --config config_lpp_llama.yaml \
       --model meta-llama/Llama-3.2-1B-Instruct --model_key llama-3.2-1b --series_prefix llama \
       --context_seconds 0 10 30 120 --out_root /gpudata/ssd1/h-sato/fmri2music-alt/data/speech/speech-emb
+  (Qwen3: --config config_lpp_qwen.yaml --model Qwen/Qwen3-1.7B --model_key qwen3-1.7b --series_prefix qwen
+   --prefix_token "<|im_start|>"、環境は mindtransformer-qwen3)
 
 出力: <out_root>/<model_key>-ctx<k>s/lpp_en-emb-window10s-stride2s-<model_key>-ctx<k>s-avg-<series>.npz
 (k = -1 は -ctxfull)。keys / vecs は window_avg_pool_activations.py の出力と同じ形。
@@ -133,6 +139,11 @@ def main():
     parser.add_argument("--stride_s", type=float, default=2.0)
     parser.add_argument("--max_batch_tokens", type=int, default=4096)
     parser.add_argument("--runs", type=int, nargs="*", default=None, help="確認用: 対象 run (1 始まり)")
+    parser.add_argument("--prefix_token", default=None,
+                        help="系列の先頭に足す特殊トークン (Qwen3 は <|im_start|>)。BOS を付けないモデルでは"
+                             "系列の先頭トークンが attention sink になり極端な値を持つので、それが窓の単語にならないよう"
+                             "Llama の BOS と同じ役のトークンを置く。単語には割り当てない。Qwen3 の <|endoftext|> は"
+                             "直後のトークンも sink にするので使わない")
     parser.add_argument("--out_root", required=True)
     args = parser.parse_args()
 
@@ -141,6 +152,12 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+    prefix_ids = []
+    if args.prefix_token is not None:
+        prefix_id = tokenizer.convert_tokens_to_ids(args.prefix_token)
+        if prefix_id is None or prefix_id == tokenizer.unk_token_id:
+            raise ValueError(f"--prefix_token {args.prefix_token} は tokenizer の語彙に無い")
+        prefix_ids = [int(prefix_id)]
     model = AutoModelForCausalLM.from_pretrained(args.model, torch_dtype="auto", device_map="auto",
                                                  low_cpu_mem_usage=True)
     model_type = next(m["type"] for m in config["models"] if m["name"] == args.model)
@@ -175,8 +192,10 @@ def main():
             contexts = build_contexts(text, spans, onsets, windows, seconds)
             for ctx in contexts:
                 enc = tokenizer(ctx["text"], return_offsets_mapping=True)
-                ctx["input_ids"] = enc["input_ids"]
-                ctx["assignment"] = assign_tokens(enc["offset_mapping"], ctx["word_starts"])
+                # 先頭に置く特殊トークンは offset を空にして、どの単語にも割り当てない
+                ctx["input_ids"] = prefix_ids + list(enc["input_ids"])
+                offsets = [(0, 0)] * len(prefix_ids) + list(enc["offset_mapping"])
+                ctx["assignment"] = assign_tokens(offsets, ctx["word_starts"])
             # 長さ順にまとめて batch にする (結果は win_index で元の窓順に戻す)
             order = sorted(range(len(contexts)), key=lambda i: len(contexts[i]["input_ids"]))
             results = {}
