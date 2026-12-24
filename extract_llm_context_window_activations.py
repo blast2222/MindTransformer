@@ -15,6 +15,15 @@ extract_llm_activations.py は run の全文を 2048 トークンずつ forward 
   つまり文脈の先頭からの位置) のまま回す (西本先生のスライディング窓と同じ与え方)。他の state は window と
   同じなので出力せず、--link_base_model_key の同じ k のディレクトリの npz への相対 symlink で埋める。
 
+--window_position_permutation (window のときだけ) は、窓内の位置 j (窓の先頭 = 0) の並びを並べ替えてから回す
+(親リポジトリの research の「窓内位置のシャッフル」の実験)。回転前の q / k と、窓で使う回転角の集合 {0, ..., n-1} は変えず、
+トークンと回転角の対応だけを変える。n は窓の平均に使うトークンの数。
+- fixed: 0..255 の固定の並べ替え P (--permutation_seed) を 1 つ決め、窓の n 個のトークンには P の先頭 n 個を大小順で
+  0..n-1 に振り直したものを、窓内の位置の順に割り当てる (どの窓でも相対的な並び方が同じ)。モデルキーは -jfix
+- random: 窓ごとに 0..n-1 の別の並べ替えを割り当てる (seed は --permutation_seed と run と窓の番号から決める)。
+  モデルキーは -jrand
+どちらも q/k-with-rope だけを書き、他の state は --link_base_model_key の同じ k の npz への相対 symlink で埋める。
+
 単語とトークンの対応: extract_llm_activations.py --positions_only が書いた *_word_positions.gz の単語ごとのトークンと、
 run 全文を同じ設定でトークン化し直した offset から、各単語の文字の範囲を作る (input_ids の一致を確かめる)。
 部分文字列をトークン化し直した各トークンは、文字の開始位置が直前に来る単語に割り当てる (元の抽出器が
@@ -152,15 +161,24 @@ def main():
                         help="q/k-with-rope の回転位置。window = 窓の先頭トークンからの位置 (既定、従来と同一)、"
                              "sequence = forward した系列の先頭 (文脈の先頭) から連続した位置のまま。"
                              "sequence では q/k-with-rope だけを書き、他の state は --link_base_model_key の npz に link する")
+    parser.add_argument("--window_position_permutation", choices=("none", "fixed", "random"), default="none",
+                        help="window のときの窓内の位置 j の並べ替え。fixed = 全窓で同じ相対的な並べ替え、"
+                             "random = 窓ごとに別の並べ替え。q/k-with-rope だけを書き、他は --link_base_model_key に link する")
+    parser.add_argument("--permutation_seed", type=int, default=0)
     parser.add_argument("--link_base_model_key", default=None,
                         help="sequence で他の state の npz を借りる元のモデルキー (例 llama-3.2-1b。"
                              "k ごとに <これ>-ctx<k>s を見る)")
     parser.add_argument("--out_root", required=True)
     args = parser.parse_args()
     sequence_mode = args.rope_position_mode == "sequence"
-    if sequence_mode and args.link_base_model_key is None:
-        raise SystemExit("--rope_position_mode sequence には --link_base_model_key が要る")
-    out_states = list(ROPE_FROM) if sequence_mode else list(PLAIN_STATES) + list(ROPE_FROM)
+    permute = args.window_position_permutation
+    if permute != "none" and sequence_mode:
+        raise SystemExit("--window_position_permutation は --rope_position_mode window のときだけ使える")
+    rope_only = sequence_mode or permute != "none"
+    if rope_only and args.link_base_model_key is None:
+        raise SystemExit("--rope_position_mode sequence / --window_position_permutation には --link_base_model_key が要る")
+    out_states = list(ROPE_FROM) if rope_only else list(PLAIN_STATES) + list(ROPE_FROM)
+    fixed_permutation = np.random.default_rng(args.permutation_seed).permutation(256)
 
     config = load_config(args.config)
     max_tokens = config["text_processing"]["processing"]["max_tokens"]
@@ -190,7 +208,8 @@ def main():
     win_label = f"window{fmt(args.window_s)}s-stride{fmt(args.stride_s)}s"
 
     for seconds in args.context_seconds:
-        key = f"{args.model_key}-{context_label(seconds)}" + ("-seqpos" if sequence_mode else "")
+        key = (f"{args.model_key}-{context_label(seconds)}" + ("-seqpos" if sequence_mode else "")
+               + {"none": "", "fixed": "-jfix", "random": "-jrand"}[permute])
         out_dir = os.path.join(args.out_root, key)
         os.makedirs(out_dir, exist_ok=True)
         accum = {}  # (series state, layer) -> list of vectors (窓順)
@@ -250,13 +269,28 @@ def main():
                     # (window_avg_pool_activations.py の --rope_position_mode window と同じ定義)
                     # sequence では起点を引かず、forward のときの位置のまま回す
                     ws_pos = 0 if sequence_mode else min(int(pos[b, assignment[w][0]]) for w in sources)
+                    delta = positions - ws_pos
+                    if permute != "none":
+                        # 窓内の位置の順位 (0..n-1) を並べ替えた位置に置き換える。回転角の集合は {0..n-1} のまま
+                        n = len(delta)
+                        rank = np.empty(n, dtype=np.int64)
+                        rank[np.argsort(delta, kind="stable")] = np.arange(n)
+                        if permute == "fixed":
+                            if n > len(fixed_permutation):
+                                raise ValueError(f"窓のトークン数 {n} が固定の並べ替えの長さを超える")
+                            head = fixed_permutation[:n]
+                            new = np.empty(n, dtype=np.int64)
+                            new[np.argsort(head, kind="stable")] = np.arange(n)
+                        else:
+                            new = np.random.default_rng([args.permutation_seed, run_1, ctx["win_index"]]).permutation(n)
+                        delta = new[rank]
                     out = {}
                     for state in out_states:
                         source = ROPE_FROM.get(state, state)
                         for layer in range(n_layers):
                             tokens = acts[source][layer][b].numpy()[needed]  # (needed tokens, dim)
                             if state in ROPE_FROM:
-                                tokens = rotate_heads(tokens, positions - ws_pos, geometry["inv_freq"],
+                                tokens = rotate_heads(tokens, delta, geometry["inv_freq"],
                                                       geometry["n_heads"][state], geometry["head_dim"])
                             word_vecs = {w: tokens[rows].mean(axis=0) for w, rows in word_rows.items()}
                             out[(STATE_RENAME[state], layer)] = np.mean([word_vecs[w] for w in sources],
@@ -287,7 +321,7 @@ def main():
             np.savez(os.path.join(out_dir, f"lpp_en-emb-{win_label}-{key}-avg-{series}.npz"),
                      keys=np.array(win_keys, dtype=object), vecs=np.stack(vecs, axis=0))
         print(f"saved {len(accum)} npz to {out_dir} (windows={len(win_keys)}, tokens={n_tokens_total})", flush=True)
-        if sequence_mode:
+        if rope_only:
             link_unchanged_series(f"{args.link_base_model_key}-{context_label(seconds)}", key, win_label,
                                   args.out_root, [STATE_RENAME[s] for s in ROPE_FROM])
 
